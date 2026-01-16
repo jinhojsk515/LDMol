@@ -1,8 +1,7 @@
 import torch
 import torch.distributed as dist
-from models import DiT_models
+from models import LDMol_models
 from download import find_model
-from diffusion import create_diffusion
 import argparse
 from transformers import T5ForConditionalGeneration, T5Tokenizer
 from train_autoencoder import ldmol_autoencoder
@@ -39,17 +38,17 @@ def main(args):
     in_channels = 64
     cross_attn = 768
     condition_dim = 1024
-    model = DiT_models[args.model](
+    model = LDMol_models[args.model](
         input_size=latent_size,
         in_channels=in_channels,
         cross_attn=cross_attn,
         condition_dim=condition_dim,
     ).to(device)
-    # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
+    # Auto-download a pre-trained model or load a custom checkpoint from train.py:
     ckpt_path = args.ckpt
     state_dict = find_model(ckpt_path)
     msg = model.load_state_dict(state_dict, strict=False)
-    if rank == 0:   print('DiT from ', ckpt_path, msg)
+    if rank == 0:   print('Model from ', ckpt_path, msg)
     model.eval()  # important!
 
     ae_config = {
@@ -85,7 +84,6 @@ def main(args):
 
     dist.barrier()
 
-    diffusion = create_diffusion(timestep_respacing="")  # default: 1000 steps, linear noise schedule
     st = time.time()
 
     x_smiles = args.input_smiles
@@ -135,22 +133,18 @@ def main(args):
     model_kwargs_n = dict(y=y_cond_n, pad_mask=pad_mask_n)
 
     for step in range(n_iter):
-        # t = torch.randint(50, diffusion.num_timesteps-50, (x.shape[0],), device=device)
-        t = random.randint(100, diffusion.num_timesteps - 100) * torch.ones((x_source.shape[0],), device=device).int()
+        t = torch.rand(x_source.shape[0], device=device)
 
         noise = torch.randn_like(x_target)
-        x_target_t = diffusion.q_sample(x_target, t, noise=noise)
-        x_source_t = diffusion.q_sample(x_source, t, noise=noise)
+        t_view = t.view(-1, 1, 1, 1)
+        x_target_t = (1 - t_view) * x_target + t_view * noise
+        x_source_t = (1 - t_view) * x_source + t_view * noise
 
         model_output_s = model(x_source_t, t, **model_kwargs_s)
-        model_output_s, _ = torch.split(model_output_s, x_source_t.shape[1], dim=1)
         model_output_sn = model(x_source_t, t, **model_kwargs_n)
-        model_output_sn, _ = torch.split(model_output_sn, x_source_t.shape[1], dim=1)
         
         model_output_t = model(x_target_t, t, **model_kwargs_t)
-        model_output_t, _ = torch.split(model_output_t, x_target_t.shape[1], dim=1)
         model_output_tn = model(x_target_t, t, **model_kwargs_n)
-        model_output_tn, _ = torch.split(model_output_tn, x_target_t.shape[1], dim=1)
 
         model_output_s = model_output_sn + cfg*(model_output_s - model_output_sn)
         model_output_t = model_output_tn + cfg*(model_output_t - model_output_tn)
@@ -179,7 +173,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="LDMol")
+    parser.add_argument("--model", type=str, choices=list(LDMol_models.keys()), default="Flow-UNet")
     parser.add_argument("--vae", type=str, default="./Pretrain/checkpoint_autoencoder.ckpt")  # Choice doesn't affect training
     parser.add_argument("--input-smiles", type=str, default="C[C@H](CCc1ccccc1)Nc1ccc(C#N)cc1F")
     parser.add_argument("--source-text", type=str, default="This molecule contains fluorine.")
@@ -190,7 +184,6 @@ if __name__ == "__main__":
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True,
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
     parser.add_argument("--ckpt", type=str, default=None,
-                        help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+                        help="Optional path to a checkpoint (default: auto-download a pre-trained model).")
     args = parser.parse_args()
     main(args)
-
