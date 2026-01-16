@@ -1,8 +1,8 @@
 import torch
 import torch.distributed as dist
-from models import DiT_models
+from models import LDMol_models
 from download import find_model
-from diffusion import create_diffusion
+from flow_matching import FlowMatching
 from tqdm import tqdm
 import argparse
 from einops import repeat
@@ -46,19 +46,19 @@ def main(args):
         condition_dim = 4096
     elif args.text_encoder_name == 'molt5':
         condition_dim = 1024
-    model = DiT_models[args.model](
+    model = LDMol_models[args.model](
         input_size=latent_size,
         in_channels=in_channels,
         cross_attn=cross_attn,
         condition_dim=condition_dim,
     ).to(device)
-    # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
+    # Auto-download a pre-trained model or load a custom checkpoint from train.py:
     ckpt_path = args.ckpt
     state_dict = find_model(ckpt_path)
     msg = model.load_state_dict(state_dict, strict=False)
-    if rank == 0:   print('DiT from ', ckpt_path, msg)
+    if rank == 0:   print('Model from ', ckpt_path, msg)
     model.eval()  # important!
-    diffusion = create_diffusion(str(args.num_sampling_steps))
+    flow_matching = FlowMatching()
 
     ae_config = {
         'bert_config_decoder': './config_decoder.json',
@@ -143,23 +143,18 @@ def main(args):
         y_null = repeat(biot5_embed_null, '1 L D -> B L D', B=len(x))
         pad_mask_null = repeat(mask_null, '1 L -> B L', B=len(x))
 
-        # Setup classifier-free guidance:
-        if using_cfg:
-            z = torch.cat([z, z], 0)
-            y = torch.cat([y_cond, y_null], 0)
-            pad_mask = torch.cat([pad_mask_cond, pad_mask_null], 0)
-            model_kwargs = dict(y=y, pad_mask=pad_mask, cfg_scale=args.cfg_scale)
-            sample_fn = model.forward_with_cfg
-        else:
-            model_kwargs = dict(y=y_cond, pad_mask=pad_mask)
-            sample_fn = model.forward
-
-        # Sample images:
-        samples = diffusion.p_sample_loop(
-            sample_fn, z.shape, z, clip_denoised=False, model_kwargs=model_kwargs, progress=False, device=device
+        # Sample latents:
+        samples = flow_matching.sample(
+            model,
+            z.shape,
+            device,
+            args.num_sampling_steps,
+            y=y_cond,
+            pad_mask=pad_mask_cond,
+            cfg_scale=args.cfg_scale if using_cfg else 1.0,
+            y_null=y_null if using_cfg else None,
+            pad_mask_null=pad_mask_null if using_cfg else None,
         )
-        if using_cfg:
-            samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
 
         samples = samples.squeeze(-1).permute((0, 2, 1))
         samples = AE_SMILES_decoder(samples, ae_model, stochastic=False, k=1)
@@ -210,7 +205,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="LDMol")
+    parser.add_argument("--model", type=str, choices=list(LDMol_models.keys()), default="Flow-UNet")
     parser.add_argument("--vae", type=str, default="./Pretrain/checkpoint_autoencoder.ckpt")  # Choice doesn't affect training
     parser.add_argument("--text-encoder-name", type=str, default="molt5")
     parser.add_argument("--description-length", type=int, default=256)
@@ -221,6 +216,6 @@ if __name__ == "__main__":
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True,
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
     parser.add_argument("--ckpt", type=str, default=None,
-                        help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+                        help="Optional path to a checkpoint (default: auto-download a pre-trained model).")
     args = parser.parse_args()
     main(args)

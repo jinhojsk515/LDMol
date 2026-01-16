@@ -5,12 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 """
-A minimal training script for DiT using PyTorch DDP.
+A minimal training script for flow matching using PyTorch DDP.
 """
 import torch
 # the first flag below was False when we tested this script but True makes A100 training a lot faster:
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
@@ -24,8 +25,8 @@ import logging
 import os
 from download import find_model
 
-from models import DiT_models
-from diffusion import create_diffusion
+from models import LDMol_models
+from flow_matching import FlowMatching, sample_timesteps
 
 from transformers import T5ForConditionalGeneration, T5Tokenizer
 from train_autoencoder import ldmol_autoencoder
@@ -91,7 +92,7 @@ def create_logger(logging_dir):
 
 def main(args):
     """
-    Trains a new DiT model.
+    Trains a new latent flow-matching model.
     """
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
 
@@ -126,7 +127,7 @@ def main(args):
         condition_dim = 4096
     elif args.text_encoder_name == 'molt5':
         condition_dim = 1024
-    model = DiT_models[args.model](
+    model = LDMol_models[args.model](
         input_size=latent_size,
         in_channels=in_channels,
         num_classes=args.num_classes,
@@ -135,16 +136,16 @@ def main(args):
     )
 
     if args.ckpt:
-        ckpt_path = args.ckpt #or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
+        ckpt_path = args.ckpt
         state_dict = find_model(ckpt_path)
         msg = model.load_state_dict(state_dict, strict=True)
-        print('load DiT from ', ckpt_path, msg)
+        print('load model from ', ckpt_path, msg)
 
-    # Note that parameter initialization is done within the DiT constructor
+    # Note that parameter initialization is done within the model constructor
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
     requires_grad(ema, False)
     model = DDP(model.to(device), device_ids=[rank], find_unused_parameters=True)
-    diffusion = create_diffusion(timestep_respacing="")  # default: 1000 steps, linear noise schedule
+    flow_matching = FlowMatching()
 
     
     ae_config = {
@@ -170,9 +171,10 @@ def main(args):
     ae_model.eval()
     print(f'AE #parameters: {sum(p.numel() for p in ae_model.parameters())}, #trainable: {sum(p.numel() for p in ae_model.parameters() if p.requires_grad)}')
 
-    logger.info(f"DiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
+    logger.info(f"Model Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
+    scaler = torch.cuda.amp.GradScaler(enabled=args.amp)
 
     text_encoder = T5ForConditionalGeneration.from_pretrained('laituan245/molt5-large-caption2smiles').to(device)
     text_tokenizer = T5Tokenizer.from_pretrained("laituan245/molt5-large-caption2smiles", model_max_length=512)
@@ -188,7 +190,7 @@ def main(args):
     dataset = smi_txt_dataset([
         './data/chebi_20/train_parsed.txt',
         './data/PubchemSTM/train_parsed.txt',
-        './data/PCdes/train_parsed.txt'
+        './data/PCdes/train_parsed.txt',
         './data/unpaired_200k.txt',
     ], data_length=None, shuffle=True, unconditional=False, raw_description=True)
     print('#data:', len(dataset))
@@ -235,13 +237,14 @@ def main(args):
                 biot5_embed, pad_mask = molT5_encoder(y, text_encoder, text_tokenizer, args.description_length, device)
                 y = biot5_embed.detach().to(device)  # batch*len*768
                 
-            t = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=device)
+            t = sample_timesteps(x.shape[0], device)
             model_kwargs = dict(y=y.type(torch.float32), pad_mask=pad_mask.bool())
-            loss_dict = diffusion.training_losses(model, x, t, model_kwargs)
-            loss = loss_dict["loss"].mean()
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+            with torch.cuda.amp.autocast(enabled=args.amp):
+                loss = flow_matching.training_loss(model, x, t, **model_kwargs).mean()
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             update_ema(ema, model.module)
 
             # Log loss values:
@@ -263,7 +266,7 @@ def main(args):
                 log_steps = 0
                 start_time = time()
 
-            # Save DiT checkpoint:
+            # Save checkpoint:
             if train_steps % args.ckpt_every == 0 and train_steps > 0:
                 if rank == 0:
                     checkpoint = {
@@ -285,12 +288,12 @@ def main(args):
 
 
 if __name__ == "__main__":
-    # Default args here will train DiT-XL/2 with the hyperparameters we used in our paper (except training iters).
+    # Default args here will train the Flow-UNet with the hyperparameters we used in our paper (except training iters).
     parser = argparse.ArgumentParser()
     parser.add_argument("--results-dir", type=str, default="results")
     parser.add_argument("--ckpt", type=str, default="")
     parser.add_argument("--text-encoder-name", type=str, default="molt5")
-    parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="LDMol")
+    parser.add_argument("--model", type=str, choices=list(LDMol_models.keys()), default="Flow-UNet")
     parser.add_argument("--description-length", type=int, default=256)
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--epochs", type=int, default=1400)
@@ -300,5 +303,6 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=16)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=10000)
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     main(args)

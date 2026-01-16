@@ -20,6 +20,93 @@ from timm.layers import use_fused_attn
 import einops
 
 
+class ResidualFiLMBlock(nn.Module):
+    def __init__(self, channels, time_dim, cross_attn_dim=0, num_heads=8):
+        super().__init__()
+        self.norm1 = nn.GroupNorm(8, channels)
+        self.norm2 = nn.GroupNorm(8, channels)
+        self.act = nn.SiLU()
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size=3, padding=1)
+        self.time_mlp = nn.Linear(time_dim, channels * 2)
+        self.cross_attn = None
+        if cross_attn_dim:
+            self.cross_attn = CrossAttention(channels, cross_attn_dim, num_heads=num_heads)
+
+    def forward(self, x, t_emb, y=None, pad_mask=None):
+        h = self.norm1(x)
+        scale, shift = self.time_mlp(t_emb).chunk(2, dim=1)
+        h = h * (1 + scale.unsqueeze(-1)) + shift.unsqueeze(-1)
+        h = self.act(h)
+        h = self.conv1(h)
+        h = self.norm2(h)
+        h = self.act(h)
+        h = self.conv2(h)
+        h = x + h
+        if self.cross_attn is not None and y is not None:
+            h_attn = self.cross_attn(h.permute(0, 2, 1), y, pad_mask)
+            h = h + h_attn.permute(0, 2, 1)
+        return h
+
+
+class FlowUNet1D(nn.Module):
+    def __init__(
+        self,
+        *,
+        input_size,
+        in_channels,
+        base_channels=256,
+        num_blocks=6,
+        cross_attn=768,
+        condition_dim=1024,
+        num_heads=8,
+        **kwargs,
+    ):
+        super().__init__()
+        self.in_channels = in_channels
+        self.input_size = input_size
+        self.time_embed = TimestepEmbedder(base_channels)
+        self.text_proj = nn.Linear(condition_dim, base_channels)
+        self.conv_in = nn.Conv1d(in_channels, base_channels, kernel_size=3, padding=1)
+        self.blocks = nn.ModuleList()
+        for idx in range(num_blocks):
+            use_cross_attn = idx % 2 == 1
+            self.blocks.append(
+                ResidualFiLMBlock(
+                    base_channels,
+                    base_channels,
+                    cross_attn_dim=cross_attn if use_cross_attn else 0,
+                    num_heads=num_heads,
+                )
+            )
+        self.out_norm = nn.GroupNorm(8, base_channels)
+        self.out_act = nn.SiLU()
+        self.conv_out = nn.Conv1d(base_channels, in_channels, kernel_size=3, padding=1)
+
+    def _pool_text(self, y, pad_mask):
+        if pad_mask is None:
+            return y.mean(dim=1)
+        mask = pad_mask.float()
+        denom = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+        pooled = (y * mask.unsqueeze(-1)).sum(dim=1) / denom
+        return pooled
+
+    def forward(self, x, t, y=None, pad_mask=None):
+        if x.dim() == 4:
+            x = x.squeeze(-1)
+        t_emb = self.time_embed(t)
+        if y is not None:
+            pooled = self._pool_text(y, pad_mask)
+            t_emb = t_emb + self.text_proj(pooled)
+        h = self.conv_in(x)
+        for block in self.blocks:
+            h = block(h, t_emb, y=y, pad_mask=pad_mask)
+        h = self.out_norm(h)
+        h = self.out_act(h)
+        h = self.conv_out(h)
+        return h.unsqueeze(-1)
+
+
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
@@ -320,7 +407,7 @@ class DiT(nn.Module):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
-        t: (N,) tensor of diffusion timesteps
+        t: (N,) tensor of timesteps
         y: (N,) tensor of class labels
         """
         x = x.squeeze(-1).permute((0, 2, 1))
@@ -471,10 +558,17 @@ def DiT_S_8(**kwargs):
     return DiT(depth=12, hidden_size=384, patch_size=8, num_heads=6, **kwargs)
 
 
-DiT_models = {
+def Flow_UNet(**kwargs):
+    return FlowUNet1D(**kwargs)
+
+
+LDMol_models = {
+    'Flow-UNet': Flow_UNet,
     'LDMol': LDMol,
     'DiT-XL/2': DiT_XL_2, 'DiT-XL/4': DiT_XL_4, 'DiT-XL/8': DiT_XL_8,
     'DiT-L/2': DiT_L_2, 'DiT-L/4': DiT_L_4, 'DiT-L/8': DiT_L_8,
     'DiT-B/2': DiT_B_2, 'DiT-B/4': DiT_B_4, 'DiT-B/8': DiT_B_8,
     'DiT-S/2': DiT_S_2, 'DiT-S/4': DiT_S_4, 'DiT-S/8': DiT_S_8,
 }
+
+DiT_models = LDMol_models

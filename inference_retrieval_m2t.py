@@ -1,8 +1,7 @@
 import torch
 import torch.distributed as dist
-from models import DiT_models
+from models import LDMol_models
 from download import find_model
-from diffusion import create_diffusion
 from tqdm import tqdm
 import argparse
 from transformers import T5ForConditionalGeneration, T5Tokenizer
@@ -42,19 +41,18 @@ def main(args):
     in_channels = 64
     cross_attn = 768
     condition_dim = 1024
-    model = DiT_models[args.model](
+    model = LDMol_models[args.model](
         input_size=latent_size,
         in_channels=in_channels,
         cross_attn=cross_attn,
         condition_dim=condition_dim,
     ).to(device)
-    # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
+    # Auto-download a pre-trained model or load a custom checkpoint from train.py:
     ckpt_path = args.ckpt
     state_dict = find_model(ckpt_path)
     msg = model.load_state_dict(state_dict, strict=False)
-    if rank == 0:   print('DiT from ', ckpt_path, msg)
+    if rank == 0:   print('Model from ', ckpt_path, msg)
     model.eval()  # important!
-    diffusion = create_diffusion(str(args.num_sampling_steps))
 
     ae_config = {
         'bert_config_decoder': './config_decoder.json',
@@ -110,7 +108,6 @@ def main(args):
         drop_last=True
     )
 
-    diffusion = create_diffusion(timestep_respacing="")  # default: 1000 steps, linear noise schedule
     st = time.time()
     sampler.set_epoch(0)
     loader = tqdm(loader, miniters=1) if rank == 0 else loader
@@ -134,15 +131,16 @@ def main(args):
             x_i = einops.repeat(x[i], 'F L P -> B F L P', B=x.size(0))
             losses = torch.zeros(x.size(0))
             for _ in range(args.n_iter):
-                t = random.randint(50, diffusion.num_timesteps-50) * torch.ones((x.shape[0],), device=device).int()
-                
+                t = torch.rand(x.shape[0], device=device)
+
                 noise = torch.randn_like(x_i[0])
                 noise = einops.repeat(noise, 'F L P -> B F L P', B=x.size(0))
-                
-                x_t = diffusion.q_sample(x_i, t, noise=noise)
+
+                t_view = t.view(-1, 1, 1, 1)
+                x_t = (1 - t_view) * x_i + t_view * noise
                 model_output = model(x_t, t, **model_kwargs)
-                model_output, _ = torch.split(model_output, x_t.shape[1], dim=1)
-                losses += torch.mean(((model_output - noise) ** 2).squeeze(-1), dim=(1, 2)).cpu()
+                v_target = noise - x_i
+                losses += torch.mean(((model_output - v_target) ** 2).squeeze(-1), dim=(1, 2)).cpu()
             with open('./generated_molecules_retrieval.txt', 'a') as f:
                 f.write(x_smiles[i]+y[i]+'\t'+str(int(torch.argmin(losses).item() == i))+'\n')
             if torch.argmin(losses).item() == i:
@@ -171,7 +169,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="LDMol")
+    parser.add_argument("--model", type=str, choices=list(LDMol_models.keys()), default="Flow-UNet")
     parser.add_argument("--vae", type=str, default="./Pretrain/checkpoint_autoencoder.ckpt")  # Choice doesn't affect training
     parser.add_argument("--text-encoder-name", type=str, default="molt5")
     parser.add_argument("--dataset", type=str, default="./data/retrieval_test_custom.txt")      # './data/retrieval_test_custom.txt', './data/PCdes/test.txt'
@@ -179,12 +177,10 @@ if __name__ == "__main__":
     parser.add_argument("--description-length", type=int, default=256)
     parser.add_argument("--n-iter", type=int, default=10)
     parser.add_argument("--per-proc-batch-size", type=int, default=64)
-    parser.add_argument("--num-sampling-steps", type=int, default=100)
     parser.add_argument("--global-seed", type=int, default=0)
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True,
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
     parser.add_argument("--ckpt", type=str, default=None,
-                        help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+                        help="Optional path to a checkpoint (default: auto-download a pre-trained model).")
     args = parser.parse_args()
     main(args)
-
